@@ -28,6 +28,9 @@ dependencies = [
 ]
 requires-python = ">=3.9, <4"
 
+[project.scripts]
+flist = "edalize.tools.flist:main"
+
 [project.optional-dependencies]
 reporting = ["pandas", "pyparsing"]
 
