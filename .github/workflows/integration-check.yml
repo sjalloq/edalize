@@ -1,0 +1,110 @@
+name: Integration Check
+
+on:
+  schedule:
+    - cron: '0 8 * * 1'  # Monday mornings
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+
+    - name: Checkout
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Configure git
+      run: |
+        git config user.name "integration-check"
+        git config user.email "noreply@example.com"
+
+    - name: Dry-run integration
+      id: integrate
+      run: |
+        set -e
+
+        git remote add upstream https://github.com/olofk/edalize.git
+        git fetch upstream
+        git fetch origin
+
+        FEATURES=$(git branch -r --list 'origin/feature/*' | sed 's|^ *origin/||' | sort)
+        echo "Feature branches found:"
+        echo "$FEATURES"
+
+        if [ -z "$FEATURES" ]; then
+          echo "status=skip" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        # Work on a detached throwaway merge — nothing gets pushed
+        git checkout --detach upstream/main
+
+        MERGED=""
+        FAILED=""
+        UPSTREAM_HEAD=$(git rev-parse upstream/main)
+
+        for branch in $FEATURES; do
+          BRANCH_BASE=$(git merge-base upstream/main "origin/$branch" 2>/dev/null || echo "none")
+
+          echo "--- Trying $branch (diverged from main at ${BRANCH_BASE:0:8}) ---"
+
+          if git merge --no-edit --no-ff "origin/$branch" >/dev/null 2>&1; then
+            MERGED="$MERGED $branch"
+            echo "  OK"
+          else
+            git merge --abort
+            FAILED="$FAILED $branch"
+            echo "  CONFLICT"
+          fi
+        done
+
+        {
+          echo "upstream_head=${UPSTREAM_HEAD:0:12}"
+          echo "merged=$(echo $MERGED | xargs)"
+          echo "failed=$(echo $FAILED | xargs)"
+          if [ -n "$FAILED" ]; then
+            echo "status=conflicts"
+          else
+            echo "status=clean"
+          fi
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Post summary
+      if: steps.integrate.outputs.status != 'skip'
+      run: |
+        STATUS="${{ steps.integrate.outputs.status }}"
+        MERGED="${{ steps.integrate.outputs.merged }}"
+        FAILED="${{ steps.integrate.outputs.failed }}"
+        UPSTREAM="${{ steps.integrate.outputs.upstream_head }}"
+
+        if [ "$STATUS" = "clean" ]; then
+          ICON="✅"
+          VERDICT="All feature branches integrate cleanly onto upstream/main."
+        else
+          ICON="❌"
+          VERDICT="Some branches have conflicts and need attention."
+        fi
+
+        cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+        ## $ICON Integration Check
+
+        **Upstream main:** \`$UPSTREAM\`
+
+        **Merged OK:**
+        $(for b in $MERGED; do echo "- \`$b\`"; done)
+
+        **Conflicts:**
+        $(if [ -z "$FAILED" ]; then echo "_None_"; else for b in $FAILED; do echo "- ⚠️ \`$b\`"; done; fi)
+
+        **Verdict:** $VERDICT
+
+        $(if [ "$STATUS" = "conflicts" ]; then echo "_Resolve conflicts before rebuilding the integration branch._"; else echo "_Safe to rebuild integration when ready._"; fi)
+        EOF
+
+    - name: Fail on conflicts
+      if: steps.integrate.outputs.status == 'conflicts'
+      run: |
+        echo "::error::Conflicts detected in: ${{ steps.integrate.outputs.failed }}"
+        exit 1

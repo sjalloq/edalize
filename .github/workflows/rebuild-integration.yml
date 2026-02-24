@@ -1,0 +1,115 @@
+name: Rebuild Integration
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Preview only — do not push'
+        type: boolean
+        default: false
+
+concurrency:
+  group: rebuild-integration
+  cancel-in-progress: false  # don't cancel a deliberate rebuild
+
+permissions:
+  contents: write
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+
+    - name: Checkout
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Configure git
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+    - name: Rebuild integration branch
+      id: rebuild
+      run: |
+        set -e
+
+        git remote add upstream https://github.com/olofk/edalize.git
+        git fetch upstream
+        git fetch origin
+
+        FEATURES=$(git branch -r --list 'origin/feature/*' | sed 's|^ *origin/||' | sort)
+        echo "Feature branches: $FEATURES"
+
+        if [ -z "$FEATURES" ]; then
+          echo "No feature branches found."
+          echo "status=skip" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        git checkout -B integration upstream/main
+
+        MERGED=""
+        FAILED=""
+        for branch in $FEATURES; do
+          echo "--- Merging $branch ---"
+          if git merge --no-edit --no-ff "origin/$branch"; then
+            MERGED="$MERGED $branch"
+            echo "  OK: $branch"
+          else
+            git merge --abort
+            FAILED="$FAILED $branch"
+            echo "  CONFLICT: $branch — skipping"
+          fi
+        done
+
+        {
+          echo "merged=$(echo $MERGED | xargs)"
+          echo "failed=$(echo $FAILED | xargs)"
+        } >> "$GITHUB_OUTPUT"
+
+        # Abort entirely if anything failed — do not push a partial integration
+        if [ -n "$FAILED" ]; then
+          echo "::error::Refusing to push: conflicts in$FAILED"
+          echo "status=failed" >> "$GITHUB_OUTPUT"
+          exit 1
+        fi
+
+        # Check if integration actually changed
+        if git rev-parse --verify origin/integration >/dev/null 2>&1; then
+          OLD=$(git rev-parse origin/integration)
+          NEW=$(git rev-parse integration)
+          if [ "$OLD" = "$NEW" ]; then
+            echo "Integration branch unchanged, nothing to push."
+            echo "status=unchanged" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        fi
+
+        echo "status=ready" >> "$GITHUB_OUTPUT"
+
+    - name: Push integration branch
+      if: steps.rebuild.outputs.status == 'ready' && inputs.dry_run == false
+      run: git push --force-with-lease origin integration
+
+    - name: Post summary
+      if: always() && steps.rebuild.outputs.status != 'skip'
+      run: |
+        STATUS="${{ steps.rebuild.outputs.status }}"
+        MERGED="${{ steps.rebuild.outputs.merged }}"
+        FAILED="${{ steps.rebuild.outputs.failed }}"
+        DRY="${{ inputs.dry_run }}"
+
+        cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+        ## Integration Rebuild
+
+        **Merged:** $(for b in $MERGED; do echo "\`$b\`"; done)
+        $(if [ -n "$FAILED" ]; then echo "**Failed:** $(for b in $FAILED; do echo "\`$b\`"; done)"; fi)
+
+        $(if [ "$STATUS" = "ready" ] && [ "$DRY" = "true" ]; then echo "🔍 **Dry run** — branch not pushed."; fi)
+        $(if [ "$STATUS" = "ready" ] && [ "$DRY" = "false" ]; then echo "✅ **Pushed** to \`integration\`."; fi)
+        $(if [ "$STATUS" = "unchanged" ]; then echo "⏭️ No changes — push skipped."; fi)
+        $(if [ "$STATUS" = "failed" ]; then echo "❌ **Not pushed** — resolve conflicts first."; fi)
+        EOF
